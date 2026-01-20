@@ -227,22 +227,104 @@ class GSCBlockchainService {
     return transactions.sort((a, b) => b.timestamp - a.timestamp);
   }
 
-  // Create new wallet
-  createWallet(name: string): GSCWallet {
+  // Create new wallet with enhanced security - Following GSC Specifications
+  async createWallet(name: string, passphrase?: string): Promise<GSCWallet> {
     if (!this.blockchain) {
       this.createGenesisBlock();
     }
 
-    const timestamp = Date.now();
-    const randomPart = Math.random().toString(36).substring(2, 15);
-    const address = `GSC1${timestamp.toString(16)}${randomPart}`;
+    // Validate wallet name
+    if (!name || !name.trim()) {
+      throw new Error("Wallet name is required");
+    }
+
+    // Check for duplicate wallet names
+    const existingWallet = this.blockchain.wallets.find(w => w && w.name === name.trim());
+    if (existingWallet) {
+      throw new Error("Wallet name already exists");
+    }
+
+    // Generate cryptographically secure private key
+    const privateKey = this.generateSecurePrivateKey();
     
+    // Generate public key hash from private key
+    const publicKey = await this.generatePublicKeyFromPrivate(privateKey);
+    
+    // Create GSC address in proper format: GSC1{first32chars_of_private_key}
+    const address = `GSC1${privateKey.substring(0, 32)}`;
+    
+    // Check for duplicate addresses (extremely unlikely but good practice)
+    const existingAddress = this.blockchain.wallets.find(w => w && w.address === address);
+    if (existingAddress) {
+      throw new Error("Address collision detected, please try again");
+    }
+
     const wallet: GSCWallet = {
-      name: name,
+      name: name.trim(),
       address: address,
-      private_key: this.generatePrivateKey(),
-      public_key: this.generatePublicKey(address),
+      private_key: passphrase ? await this.encryptPrivateKey(privateKey, passphrase) : privateKey,
+      public_key: publicKey,
       balance: 0,
+      created: new Date().toISOString(),
+      encrypted: !!passphrase
+    };
+
+    this.blockchain!.wallets.push(wallet);
+    this.saveBlockchain();
+    
+    return wallet;
+  }
+
+  // Import wallet using private key - Following GSC Specifications
+  async importWallet(name: string, privateKey: string): Promise<GSCWallet> {
+    if (!this.blockchain) {
+      this.createGenesisBlock();
+    }
+
+    // Validate wallet name
+    if (!name || !name.trim()) {
+      throw new Error("Wallet name is required");
+    }
+
+    // Validate private key
+    if (!privateKey || !privateKey.trim()) {
+      throw new Error("Private key is required");
+    }
+
+    const cleanPrivateKey = privateKey.trim();
+    
+    // Validate private key format (64-character hexadecimal)
+    if (!/^[0-9a-fA-F]{64}$/.test(cleanPrivateKey)) {
+      throw new Error("Invalid private key format. Must be 64-character hexadecimal string");
+    }
+
+    // Check for duplicate wallet names
+    const existingWalletByName = this.blockchain.wallets.find(w => w && w.name === name.trim());
+    if (existingWalletByName) {
+      throw new Error("Wallet name already exists");
+    }
+
+    // Generate address from private key
+    const address = `GSC1${cleanPrivateKey.substring(0, 32)}`;
+
+    // Check for duplicate addresses
+    const existingWalletByAddress = this.blockchain.wallets.find(w => w && w.address === address);
+    if (existingWalletByAddress) {
+      throw new Error("Wallet with this address already exists");
+    }
+
+    // Generate public key from private key
+    const publicKey = await this.generatePublicKeyFromPrivate(cleanPrivateKey);
+    
+    // Get current balance
+    const balance = this.getWalletBalance(address);
+
+    const wallet: GSCWallet = {
+      name: name.trim(),
+      address: address,
+      private_key: cleanPrivateKey,
+      public_key: publicKey,
+      balance: balance,
       created: new Date().toISOString(),
       encrypted: false
     };
@@ -253,8 +335,8 @@ class GSCBlockchainService {
     return wallet;
   }
 
-  // Import wallet with address
-  importWalletWithAddress(name: string, address: string, private_key: string, public_key?: string): GSCWallet {
+  // Legacy method - Import wallet with address (for backward compatibility)
+  async importWalletWithAddress(name: string, address: string, private_key: string, public_key?: string): Promise<GSCWallet> {
     if (!this.blockchain) {
       this.createGenesisBlock();
     }
@@ -271,7 +353,7 @@ class GSCBlockchainService {
       name: name,
       address: address,
       private_key: private_key,
-      public_key: public_key || this.generatePublicKey(address),
+      public_key: public_key || await this.generatePublicKeyFromPrivate(private_key),
       balance: balance,
       created: new Date().toISOString(),
       encrypted: false
@@ -283,19 +365,180 @@ class GSCBlockchainService {
     return wallet;
   }
 
-  // Generate private key
-  private generatePrivateKey(): string {
-    const chars = '0123456789abcdef';
-    let result = '';
-    for (let i = 0; i < 64; i++) {
-      result += chars[Math.floor(Math.random() * chars.length)];
-    }
-    return result;
+  // Generate cryptographically secure private key - Following GSC Specifications
+  private generateSecurePrivateKey(): string {
+    // Use crypto.getRandomValues() for cryptographically secure randomness
+    const array = new Uint8Array(32); // 256 bits = 32 bytes
+    crypto.getRandomValues(array);
+    
+    // Convert to 64-character hex string
+    return Array.from(array).map(b => b.toString(16).padStart(2, '0')).join('');
   }
 
-  // Generate public key
-  private generatePublicKey(address: string): string {
-    return address.substring(4) + Math.random().toString(16).substring(2, 10);
+  // Generate public key hash from private key - Following GSC Specifications
+  private async generatePublicKeyFromPrivate(privateKey: string): Promise<string> {
+    const encoder = new TextEncoder();
+    const data = encoder.encode(privateKey);
+    const hashBuffer = await crypto.subtle.digest('SHA-256', data);
+    const hashArray = Array.from(new Uint8Array(hashBuffer));
+    return hashArray.map(b => b.toString(16).padStart(2, '0')).join('');
+  }
+
+  // Generate 12-word mnemonic seed phrase - Following GSC Specifications
+  generateMnemonic(): string[] {
+    const wordList = [
+      'abandon', 'ability', 'able', 'about', 'above', 'absent', 'absorb', 'abstract',
+      'absurd', 'abuse', 'access', 'accident', 'account', 'accuse', 'achieve', 'acid',
+      'acoustic', 'acquire', 'across', 'act', 'action', 'actor', 'actress', 'actual',
+      'adapt', 'add', 'addict', 'address', 'adjust', 'admit', 'adult', 'advance',
+      'advice', 'aerobic', 'affair', 'afford', 'afraid', 'again', 'age', 'agent',
+      'agree', 'ahead', 'aim', 'air', 'airport', 'aisle', 'alarm', 'album',
+      'alcohol', 'alert', 'alien', 'all', 'alley', 'allow', 'almost', 'alone',
+      'alpha', 'already', 'also', 'alter', 'always', 'amateur', 'amazing', 'among',
+      'amount', 'amused', 'analyst', 'anchor', 'ancient', 'anger', 'angle', 'angry',
+      'animal', 'ankle', 'announce', 'annual', 'another', 'answer', 'antenna', 'antique',
+      'anxiety', 'any', 'apart', 'apology', 'appear', 'apple', 'approve', 'april',
+      'arch', 'arctic', 'area', 'arena', 'argue', 'arm', 'armed', 'armor',
+      'army', 'around', 'arrange', 'arrest', 'arrive', 'arrow', 'art', 'artefact',
+      'artist', 'artwork', 'ask', 'aspect', 'assault', 'asset', 'assist', 'assume',
+      'asthma', 'athlete', 'atom', 'attack', 'attend', 'attitude', 'attract', 'auction',
+      'audit', 'august', 'aunt', 'author', 'auto', 'autumn', 'average', 'avocado',
+      'avoid', 'awake', 'aware', 'away', 'awesome', 'awful', 'awkward', 'axis',
+      'baby', 'bachelor', 'bacon', 'badge', 'bag', 'balance', 'balcony', 'ball',
+      'bamboo', 'banana', 'banner', 'bar', 'barely', 'bargain', 'barrel', 'base',
+      'basic', 'basket', 'battle', 'beach', 'bean', 'beauty', 'because', 'become',
+      'beef', 'before', 'begin', 'behave', 'behind', 'believe', 'below', 'belt',
+      'bench', 'benefit', 'best', 'betray', 'better', 'between', 'beyond', 'bicycle',
+      'bid', 'bike', 'bind', 'biology', 'bird', 'birth', 'bitter', 'black', 'blade',
+      'blame', 'blanket', 'blast', 'bleak', 'bless', 'blind', 'blood', 'blossom',
+      'blouse', 'blue', 'blur', 'blush', 'board', 'boat', 'body', 'boil', 'bomb',
+      'bone', 'bonus', 'book', 'boost', 'border', 'boring', 'borrow', 'boss',
+      'bottom', 'bounce', 'box', 'boy', 'bracket', 'brain', 'brand', 'brass',
+      'brave', 'bread', 'breeze', 'brick', 'bridge', 'brief', 'bright', 'bring',
+      'brisk', 'broccoli', 'broken', 'bronze', 'broom', 'brother', 'brown', 'brush',
+      'bubble', 'buddy', 'budget', 'buffalo', 'build', 'bulb', 'bulk', 'bullet',
+      'bundle', 'bunker', 'burden', 'burger', 'burst', 'bus', 'business', 'busy'
+    ];
+    
+    const mnemonic: string[] = [];
+    for (let i = 0; i < 12; i++) {
+      const randomIndex = Math.floor(Math.random() * wordList.length);
+      mnemonic.push(wordList[randomIndex]);
+    }
+    return mnemonic;
+  }
+
+  // Generate address from mnemonic - Following GSC Specifications
+  async generateAddressFromMnemonic(mnemonic: string[]): Promise<{ address: string; privateKey: string; publicKey: string }> {
+    // Create seed from mnemonic
+    const seed = mnemonic.join(' ');
+    const encoder = new TextEncoder();
+    const seedData = encoder.encode(seed);
+    
+    // Generate private key from seed using SHA-256
+    const hashBuffer = await crypto.subtle.digest('SHA-256', seedData);
+    const hashArray = Array.from(new Uint8Array(hashBuffer));
+    const privateKey = hashArray.map(b => b.toString(16).padStart(2, '0')).join('');
+    
+    // Generate public key and address
+    const publicKey = await this.generatePublicKeyFromPrivate(privateKey);
+    const address = `GSC1${privateKey.substring(0, 32)}`;
+    
+    return { address, privateKey, publicKey };
+  }
+
+  // Encrypt private key with passphrase - Following GSC Specifications
+  private async encryptPrivateKey(privateKey: string, passphrase: string): Promise<string> {
+    try {
+      const encoder = new TextEncoder();
+      const keyMaterial = await crypto.subtle.importKey(
+        'raw',
+        encoder.encode(passphrase),
+        { name: 'PBKDF2' },
+        false,
+        ['deriveBits', 'deriveKey']
+      );
+      
+      const salt = crypto.getRandomValues(new Uint8Array(16));
+      const key = await crypto.subtle.deriveKey(
+        {
+          name: 'PBKDF2',
+          salt: salt,
+          iterations: 100000,
+          hash: 'SHA-256'
+        },
+        keyMaterial,
+        { name: 'AES-GCM', length: 256 },
+        false,
+        ['encrypt']
+      );
+      
+      const iv = crypto.getRandomValues(new Uint8Array(12));
+      const encrypted = await crypto.subtle.encrypt(
+        { name: 'AES-GCM', iv: iv },
+        key,
+        encoder.encode(privateKey)
+      );
+      
+      // Combine salt, iv, and encrypted data
+      const combined = new Uint8Array(salt.length + iv.length + encrypted.byteLength);
+      combined.set(salt, 0);
+      combined.set(iv, salt.length);
+      combined.set(new Uint8Array(encrypted), salt.length + iv.length);
+      
+      return Array.from(combined).map(b => b.toString(16).padStart(2, '0')).join('');
+    } catch (error) {
+      console.error('Encryption failed:', error);
+      throw new Error('Failed to encrypt private key');
+    }
+  }
+
+  // Decrypt private key with passphrase - Following GSC Specifications
+  async decryptPrivateKey(encryptedKey: string, passphrase: string): Promise<string> {
+    try {
+      const encoder = new TextEncoder();
+      const decoder = new TextDecoder();
+      
+      // Convert hex string back to bytes
+      const combined = new Uint8Array(encryptedKey.match(/.{2}/g)!.map(byte => parseInt(byte, 16)));
+      
+      // Extract salt, iv, and encrypted data
+      const salt = combined.slice(0, 16);
+      const iv = combined.slice(16, 28);
+      const encrypted = combined.slice(28);
+      
+      const keyMaterial = await crypto.subtle.importKey(
+        'raw',
+        encoder.encode(passphrase),
+        { name: 'PBKDF2' },
+        false,
+        ['deriveBits', 'deriveKey']
+      );
+      
+      const key = await crypto.subtle.deriveKey(
+        {
+          name: 'PBKDF2',
+          salt: salt,
+          iterations: 100000,
+          hash: 'SHA-256'
+        },
+        keyMaterial,
+        { name: 'AES-GCM', length: 256 },
+        false,
+        ['decrypt']
+      );
+      
+      const decrypted = await crypto.subtle.decrypt(
+        { name: 'AES-GCM', iv: iv },
+        key,
+        encrypted
+      );
+      
+      return decoder.decode(decrypted);
+    } catch (error) {
+      console.error('Decryption failed:', error);
+      throw new Error('Failed to decrypt private key. Invalid passphrase?');
+    }
   }
 
   // Create transaction - GSC Compatible
